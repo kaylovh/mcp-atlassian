@@ -66,6 +66,51 @@ def test_init_with_basic_auth():
         assert client._current_user_account_id is None
 
 
+def test_close_closes_underlying_session():
+    """close() should close the underlying requests session connection pool."""
+    with (
+        patch("mcp_atlassian.jira.client.Jira") as mock_jira,
+        patch("mcp_atlassian.jira.client.configure_ssl_verification"),
+    ):
+        client = JiraClient(
+            config=JiraConfig(
+                url="https://test.atlassian.net",
+                auth_type="basic",
+                username="test_username",
+                api_token="test_token",
+            )
+        )
+
+        client.close()
+
+        mock_jira.return_value._session.close.assert_called_once()
+
+
+def test_token_auth_disables_library_retry_with_header() -> None:
+    """atlassian-python-api's ``retry_with_header`` performs an unbounded,
+    header-driven retry that melts down when a gateway returns ``Retry-After: 0``
+    (endless zero-delay retries surfacing a spurious 401). The client must
+    disable it so the bounded urllib3 Retry policy is the only retry layer.
+    """
+    import requests
+
+    with (
+        patch("mcp_atlassian.jira.client.Jira") as mock_jira,
+        patch("mcp_atlassian.jira.client.configure_ssl_verification"),
+    ):
+        mock_jira.return_value._session = requests.Session()
+        client = JiraClient(
+            config=JiraConfig(
+                url="https://jira.example.com",
+                auth_type="pat",
+                personal_token="t",
+                ssl_verify=False,
+            )
+        )
+
+    assert client.jira.retry_with_header is False
+
+
 @pytest.mark.security_regression
 def test_base_session_has_ssrf_redirect_hook():
     """Every fetcher's underlying session must validate redirects for SSRF, not
@@ -95,6 +140,7 @@ def test_base_session_has_ssrf_redirect_hook():
     # The hook must actually block a redirect to an internal/metadata host.
     internal_redirect = MagicMock()
     internal_redirect.is_redirect = True
+    internal_redirect.url = "https://test.atlassian.net/start"
     internal_redirect.headers = {"Location": "http://169.254.169.254/latest/meta-data/"}
     with pytest.raises(ValueError, match="SSRF"):
         for hook in hooks:
@@ -390,7 +436,7 @@ def test_init_configures_no_proxy_adapter_from_config(monkeypatch):
     assert os.environ["NO_PROXY"] == "test.atlassian.net"
     assert mock_jira._session.proxies["http"] == "http://proxy:8080"
     assert isinstance(
-        mock_jira._session.get_adapter("https://test.atlassian.net"),
+        mock_jira._session.get_adapter("https://test.atlassian.net/"),
         NoProxyAdapter,
     )
 
@@ -514,6 +560,50 @@ def test_jira_client_basic_auth_preserves_trust_env():
         JiraClient(config=config)
 
         assert mock_session.trust_env is True
+
+
+# ---------------------------------------------------------------------------
+# mTLS client certificate auth tests
+# ---------------------------------------------------------------------------
+
+
+def test_init_cert_auth() -> None:
+    """Test that cert auth initializes without credentials and disables trust_env."""
+    with (
+        patch("mcp_atlassian.jira.client.Jira") as mock_jira,
+        patch(
+            "mcp_atlassian.jira.client.configure_ssl_verification"
+        ) as mock_configure_ssl,
+    ):
+        mock_session = MagicMock()
+        mock_session.headers = {}
+        mock_jira.return_value._session = mock_session
+
+        config = JiraConfig(
+            url="https://jira.example.com",
+            auth_type="cert",
+            client_cert="/path/to/cert.pem",
+        )
+
+        JiraClient(config=config)
+
+        mock_jira.assert_called_once_with(
+            url="https://jira.example.com",
+            cloud=False,
+            verify_ssl=True,
+            timeout=75,
+        )
+        assert mock_session.trust_env is False
+        mock_configure_ssl.assert_called_once_with(
+            service_name="Jira",
+            url="https://jira.example.com",
+            session=mock_session,
+            ssl_verify=True,
+            client_cert="/path/to/cert.pem",
+            client_key=None,
+            client_key_password=None,
+            no_proxy=None,
+        )
 
 
 def test_jira_client_sets_default_user_agent() -> None:
@@ -642,3 +732,112 @@ def test_update_version_rejects_non_dict_response() -> None:
 
         with pytest.raises(ValueError, match="Unexpected response from Jira API"):
             client.update_version("10001", released=True)
+
+
+def test_session_applies_config_timeout_to_direct_session_calls():
+    """Direct ``self.jira._session`` calls (attachments, dev-status, users)
+    bypass atlassian-python-api's timeout; the session adapters must apply
+    JiraConfig.timeout so they cannot block forever."""
+    import requests
+
+    with (
+        patch("mcp_atlassian.jira.client.Jira") as mock_jira,
+        patch("mcp_atlassian.jira.client.configure_ssl_verification"),
+    ):
+        mock_jira.return_value._session = requests.Session()
+        client = JiraClient(
+            config=JiraConfig(
+                url="https://test.atlassian.net",
+                auth_type="basic",
+                username="u",
+                api_token="t",
+                timeout=12,
+            )
+        )
+
+    adapter = client.jira._session.get_adapter("https://test.atlassian.net")
+    assert getattr(adapter, "_mcp_atlassian_default_timeout", False)
+
+
+def test_get_paged_stops_on_repeated_or_endless_token():
+    """A token that repeats, or never ends, stops pagination."""
+    with (
+        patch("mcp_atlassian.jira.client.Jira.get") as mock_get,
+        patch("mcp_atlassian.jira.client.configure_ssl_verification"),
+    ):
+        client = JiraClient(
+            config=JiraConfig(
+                url="https://test.atlassian.net",
+                auth_type="basic",
+                username="test_username",
+                api_token="test_token",
+            )
+        )
+        calls = 0
+
+        def repeated(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls > 1000:
+                raise AssertionError("unbounded read")
+            return {"data": calls, "nextPageToken": "same"}
+
+        mock_get.side_effect = repeated
+        from mcp_atlassian.utils.truncation import is_truncated, more_certainly_exist
+
+        stopped = client.get_paged("get", "/test/url", {})
+        assert len(stopped) == 2
+        assert is_truncated(stopped) and not more_certainly_exist(stopped)
+
+        mock_get.side_effect = [{"data": 1, "nextPageToken": "a"}, {"data": 2}]
+        assert not is_truncated(client.get_paged("get", "/test/url", {}))
+
+        calls = 0
+
+        def endless(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls > 1000:
+                raise AssertionError("unbounded read")
+            return {"data": calls, "nextPageToken": f"t{calls}"}
+
+        mock_get.side_effect = endless
+        assert len(client.get_paged("get", "/test/url", {})) <= 100
+
+
+def test_batch_get_changelogs_marks_page_limit():
+    """Changelogs read up to the get_paged page limit come back marked."""
+    from mcp_atlassian.jira import JiraFetcher
+    from mcp_atlassian.utils.truncation import is_truncated
+
+    with (
+        patch("mcp_atlassian.jira.client.Jira.post") as mock_post,
+        patch("mcp_atlassian.jira.client.configure_ssl_verification"),
+    ):
+        fetcher = JiraFetcher(
+            config=JiraConfig(
+                url="https://test.atlassian.net",
+                auth_type="basic",
+                username="test_username",
+                api_token="test_token",
+            )
+        )
+        calls = 0
+
+        def endless(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls > 1000:
+                raise AssertionError("unbounded read")
+            return {
+                "issueChangeLogs": [{"issueId": str(calls), "changeHistories": []}],
+                "nextPageToken": f"t{calls}",
+            }
+
+        mock_post.side_effect = endless
+        assert is_truncated(fetcher.batch_get_changelogs(["PROJ-1"]))
+
+        mock_post.side_effect = [
+            {"issueChangeLogs": [{"issueId": "1", "changeHistories": []}]}
+        ]
+        assert not is_truncated(fetcher.batch_get_changelogs(["PROJ-1"]))

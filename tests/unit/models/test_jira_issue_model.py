@@ -258,7 +258,149 @@ class TestJiraIssue:
         assert issue.security is None
         assert issue.worklog is None
 
-    def test_to_simplified_dict(self, jira_issue_data):
+    def test_from_api_response_parses_environment(self):
+        """Test that the ``environment`` system field is parsed and surfaced."""
+        local_issue_data = {
+            "id": "10001",
+            "key": "PROJ-123",
+            "fields": {
+                "summary": "Test issue",
+                "environment": "Prod cluster eu-west-1",
+            },
+        }
+        issue = JiraIssue.from_api_response(
+            local_issue_data, requested_fields="environment"
+        )
+
+        assert issue.environment == "Prod cluster eu-west-1"
+        assert issue.to_simplified_dict()["environment"] == "Prod cluster eu-west-1"
+
+    def test_from_api_response_parses_environment_adf(self):
+        """Test that the Cloud ADF environment value is converted to text."""
+        local_issue_data = {
+            "id": "10002",
+            "key": "PROJ-124",
+            "fields": {
+                "summary": "Cloud issue",
+                "environment": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [
+                        {
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "Cloud ADF"}],
+                        }
+                    ],
+                },
+            },
+        }
+        issue = JiraIssue.from_api_response(
+            local_issue_data, requested_fields="environment"
+        )
+
+        assert issue.environment == "Cloud ADF"
+        assert issue.to_simplified_dict()["environment"] == "Cloud ADF"
+
+    @pytest.mark.parametrize(
+        "requested_fields", [None, "summary,description,rendered", "*all"]
+    )
+    def test_rendered_fields_surface_when_expanded(self, requested_fields):
+        """Test that ``renderedFields`` from expand=renderedFields reach the output."""
+        local_issue_data = {
+            "id": "1",
+            "key": "X-1",
+            "fields": {"summary": "s", "description": "*b*"},
+            "renderedFields": {"description": "<p><b>b</b></p>", "summary": None},
+        }
+        issue = JiraIssue.from_api_response(
+            local_issue_data, requested_fields=requested_fields
+        )
+
+        result = issue.to_simplified_dict()
+        assert result["description"] == "*b*"
+        assert result["rendered_fields"] == {"description": "<p><b>b</b></p>"}
+
+    def test_rendered_fields_respect_requested_fields(self):
+        """Test that rendered values are limited to the requested fields."""
+        local_issue_data = {
+            "id": "1",
+            "key": "X-1",
+            "fields": {"summary": "s", "environment": "prod"},
+            "renderedFields": {
+                "description": "<p>d</p>",
+                "environment": "<p>prod</p>",
+            },
+        }
+        issue = JiraIssue.from_api_response(
+            local_issue_data, requested_fields="summary,environment"
+        )
+
+        assert issue.to_simplified_dict()["rendered_fields"] == {
+            "environment": "<p>prod</p>"
+        }
+
+    def test_rendered_comments_match_issue_comments(self):
+        """Test that rendered comments keep id and HTML body for kept comments."""
+        author = {"displayName": "A", "accountId": "1"}
+        local_issue_data = {
+            "id": "1",
+            "key": "X-1",
+            "fields": {
+                "summary": "s",
+                "comment": {
+                    "comments": [
+                        {"id": "20", "body": "*new*", "author": author},
+                    ]
+                },
+            },
+            "renderedFields": {
+                "comment": {
+                    "comments": [
+                        {"id": "10", "body": "<p>old</p>", "author": author},
+                        {"id": "20", "body": "<p><b>new</b></p>", "author": author},
+                    ],
+                    "total": 2,
+                },
+            },
+        }
+        issue = JiraIssue.from_api_response(
+            local_issue_data, requested_fields="summary,comment"
+        )
+
+        assert issue.to_simplified_dict()["rendered_fields"] == {
+            "comment": [{"id": "20", "body": "<p><b>new</b></p>"}]
+        }
+
+    def test_rendered_fields_absent_without_expand(self, jira_issue_data):
+        """Test that the output is unchanged when renderedFields is not returned."""
+        issue = JiraIssue.from_api_response(jira_issue_data)
+
+        assert issue.rendered_fields == {}
+        assert "rendered_fields" not in issue.to_simplified_dict()
+
+    def test_from_api_response_builds_browse_url(self, jira_issue_data):
+        """Test creating a browser URL from the configured Jira base URL."""
+        issue = JiraIssue.from_api_response(
+            jira_issue_data,
+            base_url="https://example.atlassian.net/",
+            requested_fields="summary",
+        )
+        simplified = issue.to_simplified_dict()
+
+        assert issue.url == "https://example.atlassian.net/rest/api/2/issue/12345"
+        assert issue.browse_url == "https://example.atlassian.net/browse/PROJ-123"
+        expected_browse_url = "https://example.atlassian.net/browse/PROJ-123"
+        assert simplified["browse_url"] == expected_browse_url
+        assert "url" not in simplified
+
+    def test_from_api_response_omits_browse_url_without_base_url(self, jira_issue_data):
+        """Test browser URL is absent when no Jira base URL is provided."""
+        issue = JiraIssue.from_api_response(jira_issue_data)
+
+        assert issue.browse_url is None
+        assert "browse_url" not in issue.to_simplified_dict()
+
+    def test_to_simplified_dict(self, jira_issue_data, pacific_timezone):
         """Test converting a JiraIssue to a simplified dictionary."""
         issue = JiraIssue.from_api_response(jira_issue_data)
         simplified = issue.to_simplified_dict()
@@ -270,10 +412,8 @@ class TestJiraIssue:
         assert "summary" in simplified
         assert simplified["summary"] == "Test Issue Summary"
 
-        assert "created" in simplified
-        assert isinstance(simplified["created"], str)
-        assert "updated" in simplified
-        assert isinstance(simplified["updated"], str)
+        assert simplified["created"] == "2024-01-01 02:00:00 PST"
+        assert simplified["updated"] == "2024-01-02 07:30:00 PST"
 
         if isinstance(simplified["status"], str):
             assert simplified["status"] == "In Progress"

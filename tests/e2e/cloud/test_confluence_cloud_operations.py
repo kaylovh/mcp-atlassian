@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from mcp_atlassian.confluence import ConfluenceFetcher
+from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
 
 from .conftest import CloudInstanceInfo, CloudResourceTracker
 
@@ -110,7 +111,7 @@ class TestConfluenceCloudStorageFormat:
         storage_content = (
             "<h1>Cloud E2E Storage Format Test</h1>"
             "<p>This page uses <strong>storage format</strong>.</p>"
-            "<ul><li>Item 1</li><li>Item 2</li></ul>"
+            '<ac:figure><ri:attachment ri:filename="diagram.png" /></ac:figure>'
         )
         page = confluence_fetcher.create_page(
             space_key=cloud_instance.space_key,
@@ -121,6 +122,45 @@ class TestConfluenceCloudStorageFormat:
         )
         resource_tracker.add_confluence_page(page.id)
         assert page.id is not None
+
+        raw_page = confluence_fetcher.confluence.get_page_by_id(
+            page.id,
+            expand="body.storage",
+        )
+        raw_storage = raw_page["body"]["storage"]["value"]
+        fetched = confluence_fetcher.get_page_content(
+            page.id,
+            convert_to_markdown=False,
+        )
+
+        assert "<ri:attachment" in raw_storage
+        assert fetched.content == raw_storage
+        assert fetched.content_format == "storage"
+
+
+class TestConfluenceCloudPageSubtype:
+    """Cloud page subtype operations."""
+
+    def test_create_live_doc_page(
+        self,
+        confluence_fetcher: ConfluenceFetcher,
+        cloud_instance: CloudInstanceInfo,
+        resource_tracker: CloudResourceTracker,
+    ) -> None:
+        """Create a Live Doc and expose its subtype in the returned model."""
+        uid = uuid.uuid4().hex[:8]
+        page = confluence_fetcher.create_page(
+            space_key=cloud_instance.space_key,
+            title=f"Cloud E2E Live Doc Test {uid}",
+            body="<p>Created as a Live Doc.</p>",
+            is_markdown=False,
+            content_representation="storage",
+            subtype="live",
+        )
+        resource_tracker.add_confluence_page(page.id)
+
+        assert page.subtype == "live"
+        assert page.to_simplified_dict()["subtype"] == "live"
 
     def test_markdown_task_lists_use_confluence_storage_macros(
         self,
@@ -251,6 +291,46 @@ class TestConfluenceCloudAttachments:
         if "version" in matching[0]:
             assert matching[0]["version"]["number"] >= 2
 
+    def test_upload_keeps_a_comma_in_the_comment(
+        self,
+        confluence_fetcher: ConfluenceFetcher,
+        cloud_instance: CloudInstanceInfo,
+        resource_tracker: CloudResourceTracker,
+    ) -> None:
+        """A comment with a comma is stored as written, on create and re-upload."""
+        uid = uuid.uuid4().hex[:8]
+        page = confluence_fetcher.create_page(
+            space_key=cloud_instance.space_key,
+            title=f"Cloud E2E Attachment Comment {uid}",
+            body="<p>For attachment comment testing.</p>",
+        )
+        resource_tracker.add_confluence_page(page.id)
+        filename = f"comma-{uid}.txt"
+
+        for version, (content, comment) in enumerate(
+            (
+                (b"first", "redrawn diagram (chain registry, broker)"),
+                (b"second", "second pass, with more, commas"),
+            ),
+            start=1,
+        ):
+            result = confluence_fetcher.upload_attachment_from_content(
+                content_id=page.id,
+                filename=filename,
+                content=content,
+                comment=comment,
+            )
+            assert result["success"] is True, result
+            assert "warning" not in result
+
+            stored = confluence_fetcher.confluence.get_attachments_from_content(
+                page.id, filename=filename, expand="version,metadata"
+            )["results"]
+            assert len(stored) == 1
+            assert stored[0]["metadata"]["comment"] == comment
+            # Setting the comment must not add an attachment version.
+            assert stored[0]["version"]["number"] == version
+
 
 class TestConfluenceCloudPageHierarchy:
     """Page hierarchy (parent/child pages)."""
@@ -321,6 +401,44 @@ class TestConfluenceCloudPageLayout:
         assert 'data-table-width="1800"' in storage_body
 
 
+class TestConfluenceCloudPagePropertyRemoval:
+    """Page property removal handling."""
+
+    def test_remove_page_emoji_and_width(
+        self,
+        confluence_fetcher: ConfluenceFetcher,
+        cloud_instance: CloudInstanceInfo,
+        resource_tracker: CloudResourceTracker,
+    ) -> None:
+        uid = uuid.uuid4().hex[:8]
+        page = confluence_fetcher.create_page(
+            space_key=cloud_instance.space_key,
+            title=f"Cloud E2E Property Removal Test {uid}",
+            body="<p>Property removal test.</p>",
+            is_markdown=False,
+            content_representation="storage",
+            emoji="📄",
+            page_width="full-width",
+        )
+        resource_tracker.add_confluence_page(page.id)
+
+        assert page.emoji
+        assert page.page_width == "full-width"
+
+        updated = confluence_fetcher.update_page(
+            page.id,
+            page.title,
+            "<p>Property removal test, updated.</p>",
+            is_markdown=False,
+            content_representation="storage",
+            emoji="",
+            page_width="",
+        )
+
+        assert updated.emoji is None
+        assert updated.page_width is None
+
+
 class TestConfluenceCloudCopyAndRestrictions:
     """Page copy and restriction operations."""
 
@@ -383,6 +501,16 @@ class TestConfluenceCloudCopyAndRestrictions:
                 read_users=[account_id],
                 edit_users=[account_id],
             )
+        except MCPAtlassianAuthenticationError as exc:
+            cause_response = getattr(exc.__cause__, "response", None)
+            if getattr(cause_response, "status_code", None) != 403:
+                raise
+            # Altering content restrictions is plan-gated on Confluence Cloud
+            # (403 PermissionException on Free sites) — not a client regression.
+            # A 401 (expired/invalid credential) must still fail loudly.
+            pytest.skip(f"Page restrictions not available on this site: {exc}")
+
+        try:
             assert result["read"]["users"] == [account_id]
             assert result["update"]["users"] == [account_id]
 
@@ -440,6 +568,38 @@ class TestConfluenceCloudComments:
         comments = confluence_fetcher.get_page_comments(page.id)
         assert len(comments) > 0
 
+    def test_reply_to_comment_preserves_body(
+        self,
+        confluence_fetcher: ConfluenceFetcher,
+        cloud_instance: CloudInstanceInfo,
+        resource_tracker: CloudResourceTracker,
+    ) -> None:
+        """Cloud replies retain their body in the page comment thread."""
+        uid = uuid.uuid4().hex[:8]
+        page = confluence_fetcher.create_page(
+            space_key=cloud_instance.space_key,
+            title=f"Cloud E2E Reply Test {uid}",
+            body="<p>For reply testing.</p>",
+        )
+        resource_tracker.add_confluence_page(page.id)
+
+        parent = confluence_fetcher.add_comment(
+            page_id=page.id,
+            content=f"Cloud E2E parent comment {uid}",
+        )
+        assert parent is not None
+
+        reply = confluence_fetcher.reply_to_comment(
+            comment_id=parent.id,
+            content=f"Cloud E2E reply body {uid}",
+        )
+        assert reply is not None
+
+        comments = confluence_fetcher.get_page_comments(page.id)
+        assert any(
+            f"Cloud E2E reply body {uid}" in comment.body for comment in comments
+        )
+
     def test_add_and_get_inline_comments(
         self,
         confluence_fetcher: ConfluenceFetcher,
@@ -467,3 +627,32 @@ class TestConfluenceCloudComments:
 
         comments = confluence_fetcher.get_inline_comments(page.id)
         assert any(inline_comment.id == comment.id for inline_comment in comments)
+
+
+class TestConfluenceDateLozenge:
+    """Date lozenges in storage format are preserved in page content.
+
+    Regression for https://github.com/sooperset/mcp-atlassian/issues/897
+    """
+
+    def test_date_lozenge_preserved_in_page_content(
+        self,
+        confluence_fetcher: ConfluenceFetcher,
+        cloud_instance: CloudInstanceInfo,
+        resource_tracker: CloudResourceTracker,
+    ) -> None:
+        uid = uuid.uuid4().hex[:8]
+        storage_body = '<p>Meeting date: <time datetime="2026-02-04" /></p>'
+        page = confluence_fetcher.create_page(
+            space_key=cloud_instance.space_key,
+            title=f"Cloud E2E Date Lozenge Test {uid}",
+            body=storage_body,
+            is_markdown=False,
+            content_representation="storage",
+        )
+        resource_tracker.add_confluence_page(page.id)
+        fetched = confluence_fetcher.get_page_content(page.id)
+        content = fetched.content or ""
+        assert "2026-02-04" in content, (
+            f"Date lozenge value missing from content. Got: {content[:500]}"
+        )
