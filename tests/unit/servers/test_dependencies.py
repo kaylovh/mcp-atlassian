@@ -499,6 +499,34 @@ class TestCreateUserConfigForFetcher:
                 cloud_id="attacker-controlled-cloud-id",
             )
 
+    @pytest.mark.parametrize("config_cls", [JiraConfig, ConfluenceConfig])
+    def test_strict_url_only_dc_rejects_client_cloud_id(
+        self,
+        config_cls: type[JiraConfig] | type[ConfluenceConfig],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A client cannot leave a pinned Data Center site by naming a Cloud ID."""
+        monkeypatch.setenv("MCP_ATLASSIAN_MULTI_USER_MODE", "true")
+        base_config = config_cls(
+            url="https://atlassian.example.com",
+            auth_type="oauth",
+            oauth_config=OAuthConfig(
+                client_id="",
+                client_secret="",
+                redirect_uri="",
+                scope="",
+                base_url="https://atlassian.example.com",
+            ),
+        )
+
+        with pytest.raises(ValueError, match="does not match the server's configured"):
+            _create_user_config_for_fetcher(
+                base_config=base_config,
+                auth_type="oauth",
+                credentials={"oauth_access_token": "user-token"},
+                cloud_id="client-chosen-cloud-id",
+            )
+
     @pytest.mark.parametrize(
         "base_config",
         [

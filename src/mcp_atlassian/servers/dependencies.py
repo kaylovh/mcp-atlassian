@@ -897,6 +897,15 @@ def _create_user_config_for_fetcher(
                     scope="",
                     cloud_id=pinned_cloud_id,
                 )
+        elif cloud_id and is_url_only_multi_user_mode():
+            # A Cloud ID would switch a Data Center deployment to
+            # api.atlassian.com, away from the URL the operator pinned.
+            raise ValueError(
+                "Requested Cloud ID does not match the server's configured "
+                "Data Center site. In URL-only multi-user mode the site is "
+                "pinned to the configured URL and cannot be overridden per "
+                "request."
+            )
         if global_oauth_cfg is None:
             raise ValueError(
                 f"Global OAuth config for {type(base_config).__name__} is missing, "
