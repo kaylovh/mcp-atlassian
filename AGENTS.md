@@ -31,12 +31,42 @@ Keep fixes to existing behavior separate.
   classes, Google-style public docstrings and specific exceptions. Ruff
   targets 88 columns. See `.pre-commit-config.yaml` for mypy exceptions.
 
+## This fork
+
+`origin` is `kaylovh/mcp-atlassian` and `upstream` is `sooperset/mcp-atlassian`.
+The fork adds URL-only multi-user mode (`--multi-user` or
+`MCP_ATLASSIAN_MULTI_USER_MODE=true`), so a team can share one HTTP server that
+stores no Atlassian credentials. It must keep these guarantees.
+
+- Each request runs only with its sender's `Authorization` header. A request
+  without credentials is rejected unless the operator sets
+  `ALLOW_GLOBAL_CRED_FALLBACK=true`.
+- Clients cannot leave the configured `JIRA_URL` / `CONFLUENCE_URL`. URL override
+  headers are ignored. A Cloud ID that does not match the site is rejected, on
+  Data Center too.
+- `ATLASSIAN_OAUTH_ENABLE=true` keeps its older behavior, including URL headers.
+- `stdio` is refused because it has no per-request headers.
+
+The logic is in `utils/env.py`, `utils/environment.py`, `utils/oauth.py`,
+`servers/dependencies.py`, `servers/main.py` and both `config.py` files.
+
+To sync, merge `upstream/main` with a merge commit; a squash loses the shared
+history and repeats old conflicts. Upstream auth changes can merge cleanly and
+still break a guarantee, so read their diff in the files above and run the full
+unit suite.
+
+To release, get the change onto `main`, wait for its Run Tests, Lint and Docs
+runs to pass, then push a tag named `v<upstream version>-multi-user`. **Docker
+Publish** pushes that version to GHCR and to Docker Hub (`DOCKERHUB_IMAGE`), and
+leaves `latest` unset. Publish images only: PyPI belongs to upstream.
+
 ## Verification
 
 Add regression tests for fixes and tests for new behavior. Use fixtures in
 `tests/` and mocks by default. Run affected tests and
 `uv run --frozen pre-commit run --files <changed-files>`. For a prose change,
-check the diff and any changed links. Use broader checks when relevant.
+check the diff and any changed links. Run the full unit suite (about two
+minutes) after changes to shared auth, config or server code.
 
 ```sh
 uv run --frozen pytest tests/unit/
@@ -60,5 +90,6 @@ Write a concise summary. Use `Reported-by:<name>` for a reporter and
 
 Only `lint`, `check`, `Run pytest on Python 3.10`, `Run pytest on Python 3.11`
 and `Run pytest on Python 3.12` are required. No approval or branch update
-is required. Rebase only on conflict. Use squash merge only. Full release
+is required. Rebase only on conflict. Use squash merge only, except for
+upstream syncs in this fork. Full release
 verification runs separately from PR checks.
