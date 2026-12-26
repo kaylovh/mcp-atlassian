@@ -343,7 +343,6 @@ class JiraConfig:
             # Server/DC: PAT takes priority over OAuth (fixes #824)
             if personal_token:
                 if oauth_config:
-                    logger = logging.getLogger("mcp-atlassian.jira.config")
                     logger.warning(
                         "Both PAT and OAuth configured for Server/DC. Using PAT."
                     )
@@ -411,7 +410,6 @@ class JiraConfig:
         Returns:
             bool: True if authentication is fully configured, False otherwise.
         """
-        logger = logging.getLogger("mcp-atlassian.jira.config")
         if self.auth_type is None and is_multi_user_mode():
             logger.debug(
                 "Multi-user mode: per-request credentials expected via headers"

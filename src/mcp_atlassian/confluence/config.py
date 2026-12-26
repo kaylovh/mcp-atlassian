@@ -21,6 +21,8 @@ from ..utils.oauth import (
 from ..utils.proxy import get_proxy_settings_from_env
 from ..utils.urls import is_atlassian_cloud_url
 
+logger = logging.getLogger("mcp-atlassian.confluence.config")
+
 
 @dataclass
 class ConfluenceConfig:
@@ -201,7 +203,6 @@ class ConfluenceConfig:
             # Server/DC: PAT takes priority over OAuth (fixes #824)
             if personal_token:
                 if oauth_config:
-                    logger = logging.getLogger("mcp-atlassian.confluence.config")
                     logger.warning(
                         "Both PAT and OAuth configured for Server/DC. Using PAT."
                     )
@@ -278,7 +279,6 @@ class ConfluenceConfig:
         Returns:
             bool: True if authentication is fully configured, False otherwise.
         """
-        logger = logging.getLogger("mcp-atlassian.confluence.config")
         if self.auth_type is None and is_multi_user_mode():
             logger.debug(
                 "Multi-user mode: per-request credentials expected via headers"
