@@ -15,10 +15,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Allow injecting the package version at build time so that the image
 # reports the correct version even without a .git directory.
+# Fork releases are tagged X.Y.Z-multi-user, which PEP 440 spells X.Y.Z+multi.user.
 ARG VERSION
 
 COPY . /app
 RUN if [ -n "$VERSION" ] && echo "$VERSION" | grep -qE '^[0-9]'; then \
+      VERSION=$(echo "$VERSION" | sed 's/-multi-user$/+multi.user/'); \
       sed -i "s/fallback-version = \"[^\"]*\"/fallback-version = \"$VERSION\"/" pyproject.toml; \
     fi
 RUN --mount=type=cache,target=/root/.cache/uv \

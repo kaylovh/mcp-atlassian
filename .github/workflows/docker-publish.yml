@@ -16,6 +16,9 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # Set repo variable DOCKERHUB_IMAGE (e.g. kaylovh/mcp-atlassian) and
+  # secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN to also publish to Docker Hub.
+  DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
 
 jobs:
   release-gate:
@@ -55,7 +58,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+            ${{ env.DOCKERHUB_IMAGE != '' && format('docker.io/{0}', env.DOCKERHUB_IMAGE) || '' }}
           tags: |
             # Create 'main' tag on push to main branch
             type=ref,event=branch,branch=main
@@ -78,6 +83,14 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        # Only when Docker Hub publishing is configured, and never on PRs
+        if: github.event_name != 'pull_request' && env.DOCKERHUB_IMAGE != ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push Docker image
         id: docker_build

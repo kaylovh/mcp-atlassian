@@ -137,7 +137,9 @@ def _artifacts(wheel: Path, sdist: Path, checks: Checks) -> str:
     )
     if os.getenv("GITHUB_REF_TYPE") == "tag":
         tag = os.environ["GITHUB_REF_NAME"]
-        checks.check(version == Version(tag), f"version matches {tag}")
+        # Fork tags such as v0.24.11-multi-user are not PEP 440 versions.
+        if not tag.endswith("-multi-user"):
+            checks.check(version == Version(tag), f"version matches {tag}")
     return str(version)
 
 
