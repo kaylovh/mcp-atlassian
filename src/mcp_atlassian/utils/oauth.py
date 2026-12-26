@@ -11,6 +11,9 @@ import hashlib
 import json
 import logging
 import os
+import sys
+import tempfile
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -25,6 +28,37 @@ from .urls import is_atlassian_cloud_url
 # Configure logging
 logger = logging.getLogger("mcp-atlassian.oauth")
 
+_TOKEN_ERROR_FIELD_MAX_LENGTH = 200
+
+
+def _describe_token_error(response: requests.Response) -> str:
+    """Summarize a failed token endpoint response without logging its body.
+
+    A token endpoint body can carry tokens or other secrets, so only the
+    standard OAuth ``error`` and ``error_description`` fields are kept.
+
+    Args:
+        response: The failed token endpoint response.
+
+    Returns:
+        A short, log-safe description of the failure.
+    """
+    try:
+        data = response.json()
+    except ValueError:
+        return "Response body omitted."
+    if not isinstance(data, dict):
+        return "Response body omitted."
+    parts = []
+    for field_name in ("error", "error_description"):
+        value = data.get(field_name)
+        if isinstance(value, str) and value:
+            parts.append(f"{field_name}={value[:_TOKEN_ERROR_FIELD_MAX_LENGTH]!r}")
+    if not parts:
+        return "Response body omitted."
+    return "OAuth " + ", ".join(parts)
+
+
 # Cloud OAuth endpoints
 CLOUD_TOKEN_URL = "https://auth.atlassian.com/oauth/token"  # noqa: S105 - This is a public API endpoint URL, not a password
 CLOUD_AUTHORIZE_URL = "https://auth.atlassian.com/authorize"
@@ -38,6 +72,10 @@ AUTHORIZE_URL = CLOUD_AUTHORIZE_URL
 DC_TOKEN_PATH = "/rest/oauth2/latest/token"  # noqa: S105
 DC_AUTHORIZE_PATH = "/rest/oauth2/latest/authorize"
 
+# Serializes refreshes across OAuthConfig instances in this process (Jira and
+# Confluence each build their own config from the same token store).
+_REFRESH_LOCK = threading.Lock()
+
 TOKEN_EXPIRY_MARGIN = 300  # 5 minutes in seconds
 
 # HTTP request timeouts (in seconds)
@@ -47,6 +85,155 @@ HTTP_CONNECT_TIMEOUT = 5
 HTTP_READ_TIMEOUT = 20
 HTTP_TIMEOUT = (HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT)
 KEYRING_SERVICE_NAME = "mcp-atlassian-oauth"
+
+# Unauthenticated endpoint on an Atlassian Cloud site that returns the site's
+# tenant (Cloud) ID: ``GET https://<site>/_edge/tenant_info`` -> ``{"cloudId": ...}``.
+TENANT_INFO_PATH = "/_edge/tenant_info"
+
+# Cache resolved Cloud IDs per site origin so the request path avoids repeat
+# lookups. URL-only multi-user deployments pin a single site, so this stays tiny.
+_CLOUD_ID_CACHE: dict[str, str] = {}
+
+
+def resolve_cloud_id_for_url(url: str) -> str | None:
+    """Resolve the authoritative Atlassian Cloud ID for a configured site URL.
+
+    In URL-only multi-user mode the operator pins the Atlassian site via
+    ``JIRA_URL`` / ``CONFLUENCE_URL``. Cloud OAuth clients ultimately call
+    ``https://api.atlassian.com/ex/<service>/<cloud_id>``, so the server must
+    determine the Cloud ID for its *configured* site rather than trusting a
+    client-supplied ``X-Atlassian-Cloud-Id`` header, which could otherwise
+    redirect requests to a different tenant.
+
+    Resolution order:
+
+    1. ``ATLASSIAN_OAUTH_CLOUD_ID`` environment variable — an explicit
+       server-side pin (no network call).
+    2. The site's unauthenticated ``/_edge/tenant_info`` endpoint (cached).
+
+    Args:
+        url: The configured Atlassian site base URL.
+
+    Returns:
+        The Cloud ID string, or ``None`` if the URL is not an Atlassian Cloud
+        site or the Cloud ID could not be resolved.
+    """
+    env_cloud_id = os.getenv("ATLASSIAN_OAUTH_CLOUD_ID")
+    if env_cloud_id:
+        return env_cloud_id
+
+    if not url or not is_atlassian_cloud_url(url):
+        return None
+
+    parsed = urllib.parse.urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin in _CLOUD_ID_CACHE:
+        return _CLOUD_ID_CACHE[origin]
+
+    tenant_info_url = f"{origin}{TENANT_INFO_PATH}"
+    try:
+        response = requests.get(tenant_info_url, timeout=HTTP_TIMEOUT)
+        response.raise_for_status()
+        cloud_id = response.json().get("cloudId")
+    except (requests.RequestException, ValueError) as e:
+        logger.warning(
+            "Failed to resolve Cloud ID for %s via %s: %s",
+            origin,
+            TENANT_INFO_PATH,
+            e,
+        )
+        return None
+
+    if cloud_id:
+        _CLOUD_ID_CACHE[origin] = cloud_id
+        return cloud_id
+
+    logger.warning("No cloudId returned by %s", tenant_info_url)
+    return None
+
+
+# Windows refuses to replace a file that another process has open (ordinary
+# Python file handles do not share delete access). Readers of the token file
+# hold it only briefly, so retry for up to about half a second.
+_TOKEN_REPLACE_ATTEMPTS = 10
+_TOKEN_REPLACE_RETRY_DELAY = 0.05
+
+
+def _create_windows_token_file(directory: Path) -> tuple[int, str]:
+    """Create an exclusive file with a protected DACL before writing any tokens."""
+    import msvcrt
+    import secrets
+
+    import win32api
+    import win32con
+    import win32file
+    import win32security as security
+
+    token = security.OpenProcessToken(
+        win32api.GetCurrentProcess(), security.TOKEN_QUERY
+    )
+    try:
+        user, _ = security.GetTokenInformation(token, security.TokenUser)
+    finally:
+        token.Close()
+    sid = security.ConvertSidToStringSid(user)
+    attributes = security.SECURITY_ATTRIBUTES()
+    attributes.bInheritHandle = False
+    # Set the owner and grant only the current user full access, without inheritance.
+    attributes.SECURITY_DESCRIPTOR = (
+        security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            f"O:{sid}D:P(A;;FA;;;{sid})", security.SDDL_REVISION_1
+        )
+    )
+    name = str(directory / f".oauth-{secrets.token_hex(16)}.tmp")
+    handle = win32file.CreateFile(
+        name,
+        win32con.GENERIC_WRITE | win32con.GENERIC_READ,
+        0,
+        attributes,
+        win32con.CREATE_NEW,
+        win32con.FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    try:
+        # Some filesystems silently discard security descriptors.
+        descriptor = security.GetSecurityInfo(
+            handle, security.SE_FILE_OBJECT, security.DACL_SECURITY_INFORMATION
+        )
+        control, _ = descriptor.GetSecurityDescriptorControl()
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if (
+            not control & security.SE_DACL_PROTECTED
+            or acl is None
+            or acl.GetAceCount() != 1
+            or acl.GetAce(0)[0] != (security.ACCESS_ALLOWED_ACE_TYPE, 0)
+            or acl.GetAce(0)[2] != user
+        ):
+            raise PermissionError("Cannot enforce a private Windows OAuth token file")
+        fd = msvcrt.open_osfhandle(int(handle), os.O_WRONLY | os.O_BINARY)  # type: ignore[attr-defined]
+        handle.Detach()  # The file descriptor owns the handle now.
+        return fd, name
+    except BaseException:
+        handle.Close()
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def _replace_token_file(src: str, dst: Path) -> None:
+    """Move src over dst, retrying while Windows reports dst as in use.
+
+    Args:
+        src: The new token file.
+        dst: The token file to replace.
+    """
+    for attempt in range(_TOKEN_REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == _TOKEN_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_TOKEN_REPLACE_RETRY_DELAY)
 
 
 @dataclass
@@ -182,7 +369,7 @@ class OAuthConfig:
             if not response.ok:
                 logger.error(
                     f"Token exchange failed with status {response.status_code}. "
-                    f"Response: {response.text}"
+                    f"{_describe_token_error(response)}"
                 )
                 return False
 
@@ -246,10 +433,6 @@ class OAuthConfig:
                 f"Failed to decode JSON response from token endpoint: {e}",
                 exc_info=True,
             )
-            logger.error(
-                f"Response text that failed to parse: "
-                f"{response.text if 'response' in locals() else 'Response object not available'}"
-            )
             return False
         except Exception as e:
             logger.error(f"Failed to exchange code for tokens: {e}")
@@ -261,6 +444,57 @@ class OAuthConfig:
         Returns:
             True if the token was successfully refreshed, False otherwise.
         """
+        with _REFRESH_LOCK:
+            return self._refresh_access_token_locked()
+
+    def _adopt_stored_tokens(self) -> bool:
+        """Adopt tokens another instance already saved to the shared store.
+
+        Refresh tokens rotate, so after another instance (Jira/Confluence config
+        or another process) refreshes, this instance's in-memory refresh token is
+        disabled. Re-read the store and pick up the newer tokens.
+
+        Returns:
+            True if the stored access token is still valid and was adopted.
+        """
+        stored: dict[str, Any] = {}
+        try:
+            token_json = keyring.get_password(
+                KEYRING_SERVICE_NAME, self._get_keyring_username()
+            )
+            if token_json:
+                stored = json.loads(token_json)
+        except Exception as e:
+            logger.debug(f"Could not re-read OAuth tokens from keyring: {e}")
+        stored = stored or self._load_tokens_from_file(self.client_id)
+
+        # The token file and the unscoped key are shared by every site
+        if stored.get("base_url") != self.base_url or (
+            not self.is_data_center and stored.get("cloud_id") != self.cloud_id
+        ):
+            return False
+
+        # An older entry (e.g. after a failed save) holds a dead refresh token
+        stored_expires = stored.get("expires_at")
+        if not stored_expires or stored_expires <= (self.expires_at or 0):
+            return False
+
+        if stored.get("refresh_token"):
+            self.refresh_token = stored["refresh_token"]
+
+        stored_access = stored.get("access_token")
+        if stored_access and time.time() + TOKEN_EXPIRY_MARGIN < stored_expires:
+            self.access_token = stored_access
+            self.expires_at = stored_expires
+            logger.debug("Adopted OAuth tokens refreshed by another instance")
+            return True
+        return False
+
+    def _refresh_access_token_locked(self) -> bool:
+        """Refresh the access token; the caller holds ``_REFRESH_LOCK``."""
+        if self._adopt_stored_tokens():
+            return True
+
         if not self.refresh_token:
             logger.error("No refresh token available")
             return False
@@ -398,9 +632,10 @@ class OAuthConfig:
                         will use the current object attributes.
         """
         try:
-            # Create the directory if it doesn't exist
             token_dir = Path.home() / ".mcp-atlassian"
-            token_dir.mkdir(exist_ok=True)
+            token_dir.mkdir(mode=0o700, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(token_dir, 0o700)
 
             # Save the tokens to a file
             token_path = token_dir / f"oauth-{self.client_id}.json"
@@ -414,8 +649,28 @@ class OAuthConfig:
                     "base_url": self.base_url,
                 }
 
-            with open(token_path, "w") as f:
-                json.dump(token_data, f)
+            # Write to a new file and swap it in with os.replace, so readers
+            # see either the old tokens or the new ones, and a failed or
+            # interrupted write keeps the old ones. Atlassian rotates refresh
+            # tokens, so the stored one may be the only one that still works.
+            if os.name == "nt":
+                fd, tmp_name = _create_windows_token_file(token_dir)
+            else:
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".oauth-{self.client_id}.", suffix=".tmp", dir=token_dir
+                )
+            try:
+                with os.fdopen(fd, "w") as f:
+                    if os.name != "nt":
+                        # Restore owner access even with a restrictive umask.
+                        os.fchmod(fd, 0o600)
+                    json.dump(token_data, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                _replace_token_file(tmp_name, token_path)
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
 
             logger.debug(f"Saved OAuth tokens to file {token_path} (fallback storage)")
         except Exception as e:

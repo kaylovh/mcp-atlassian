@@ -5,6 +5,9 @@ import re
 from typing import Any
 from urllib.parse import quote
 
+from atlassian.errors import ApiValueError
+from requests import HTTPError
+
 from ..models.confluence import (
     ConfluencePage,
     ConfluenceSearchResult,
@@ -12,15 +15,119 @@ from ..models.confluence import (
     ConfluenceUserSearchResults,
 )
 from ..models.confluence.common import ConfluenceUser
+from ..models.confluence.search import get_search_result_identifier
 from ..utils.decorators import handle_atlassian_api_errors
+from ..utils.pagination import clamp_limit
+from ..utils.query_scope import and_scope_clause
 from .client import ConfluenceClient
 from .utils import quote_cql_identifier_if_needed
 
 logger = logging.getLogger("mcp-atlassian")
 
 
+def _html_document(value: object) -> bool:
+    return isinstance(value, str) and value.lstrip()[:16].lower().startswith(
+        ("<html", "<!doctype html")
+    )
+
+
 class SearchMixin(ConfluenceClient):
     """Mixin for Confluence search operations."""
+
+    def _and_spaces_filter(self, cql: str, filter_to_use: str) -> str:
+        """AND a single comma-separated spaces allowlist into ``cql``.
+
+        Always ANDs the allowlist, even when the caller's CQL already names a
+        space, so a caller-supplied ``space = X`` cannot escape it.
+        """
+        spaces = [s.strip() for s in filter_to_use.split(",")]
+        space_query = " OR ".join(
+            [f"space = {quote_cql_identifier_if_needed(space)}" for space in spaces]
+        )
+        # The caller's CQL is validated as one balanced expression first, so a
+        # stray `)` cannot close the wrapper and OR around the allowlist.
+        cql = and_scope_clause(cql, space_query, "CQL")
+        logger.info(f"Applied spaces filter to query: {cql}")
+        return cql
+
+    @staticmethod
+    def _validate_search_response(response: Any, operation: str) -> dict[str, Any]:
+        """Ensure a search API response has a list of results.
+
+        A well-formed Confluence search response always includes a "results"
+        field containing a list (which may legitimately be empty). A response
+        missing it or containing a different type indicates an API, network, or
+        processing failure that must surface as an error rather than be
+        silently treated as an empty result set.
+
+        Args:
+            response: The raw response returned by the Confluence API.
+            operation: Human-readable operation name for the error message
+                (e.g. "search", "user search").
+
+        Returns:
+            The validated response dictionary.
+
+        Raises:
+            ValueError: If the response is not a dict or "results" is not a
+                list.
+        """
+        if not isinstance(response, dict) or "results" not in response:
+            error = (
+                f"Confluence {operation} returned a malformed response "
+                "missing the 'results' field"
+            )
+            raise ValueError(error)
+        if not isinstance(response["results"], list):
+            error = (
+                f"Confluence {operation} returned a malformed response "
+                "where 'results' is not a list"
+            )
+            raise ValueError(error)
+        return response
+
+    def _query_content(self, cql: str, limit: int) -> dict[str, Any]:
+        """Recover from a Cloud search endpoint returning an HTML error page."""
+        try:
+            # /rest/api/search needs the "content." prefix on both expansions;
+            # a bare "history,version" is silently ignored.
+            data = self.confluence.cql(
+                cql=cql, limit=limit, expand="content.history,content.version"
+            )
+        except (ApiValueError, HTTPError) as exc:
+            # The SDK wraps HTTP 400 in ApiValueError.
+            failure = exc.reason if isinstance(exc, ApiValueError) else exc
+            response = failure.response if isinstance(failure, HTTPError) else None
+            if (
+                not self.config.is_cloud
+                or response is None
+                or response.status_code != 400
+            ):
+                raise
+            mime = response.headers.get("Content-Type", "").partition(";")[0]
+            if mime.strip().lower() != "text/html" and not _html_document(
+                response.text
+            ):
+                raise
+        else:
+            if not self.config.is_cloud or not _html_document(data):
+                return self._validate_search_response(data, "search")
+
+        # Reuse the already scoped query. Content search returns flat records.
+        fallback = self._validate_search_response(
+            self.confluence.get(
+                f"{self._v1_rest_base_url()}/rest/api/content/search",
+                absolute=True,
+                params={"cql": cql, "expand": "history,version", "limit": limit},
+            ),
+            "content search",
+        )
+        items = []
+        for row in fallback["results"]:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid content search result")
+            items.append({"content": row, "excerpt": row.get("excerpt", "")})
+        return {**fallback, "results": items}
 
     @handle_atlassian_api_errors("Confluence API")
     def search(
@@ -32,8 +139,9 @@ class SearchMixin(ConfluenceClient):
         Args:
             cql: Confluence Query Language string
             limit: Maximum number of results to return
-            spaces_filter: Optional comma-separated list of space keys to filter by,
-                overrides config
+            spaces_filter: Optional comma-separated list of space keys to narrow
+                results within the configured allowlist (ANDed with config,
+                never replaces it)
 
         Returns:
             List of ConfluencePage models containing search results
@@ -42,30 +150,17 @@ class SearchMixin(ConfluenceClient):
             MCPAtlassianAuthenticationError: If authentication fails with the
                 Confluence API (401/403)
         """
-        # Use spaces_filter parameter if provided, otherwise fall back to config
-        filter_to_use = spaces_filter or self.config.spaces_filter
+        limit = clamp_limit(limit, context="confluence.search")
 
-        # Apply spaces filter if present
-        if filter_to_use:
-            # Split spaces filter by commas and handle possible whitespace
-            spaces = [s.strip() for s in filter_to_use.split(",")]
+        # config.spaces_filter is a hard boundary and is always applied; a
+        # caller-supplied spaces_filter may only *narrow* within it (both ANDed),
+        # never replace it — otherwise the tool argument would defeat the
+        # operator's allowlist in shared-credential deployments.
+        for filter_str in (self.config.spaces_filter, spaces_filter):
+            if filter_str:
+                cql = self._and_spaces_filter(cql, filter_str)
 
-            # Build the space filter query part using proper quoting for each space key
-            space_query = " OR ".join(
-                [f"space = {quote_cql_identifier_if_needed(space)}" for space in spaces]
-            )
-
-            # Add the space filter to existing query with parentheses
-            if cql and space_query:
-                if "space = " not in cql:  # Only add if not already filtering by space
-                    cql = f"({cql}) AND ({space_query})"
-            else:
-                cql = space_query
-
-            logger.info(f"Applied spaces filter to query: {cql}")
-
-        # Execute the CQL search query
-        results = self.confluence.cql(cql=cql, limit=limit)
+        results = self._query_content(cql, limit)
 
         # Convert the response to a search result model
         search_result = ConfluenceSearchResult.from_api_response(
@@ -80,10 +175,12 @@ class SearchMixin(ConfluenceClient):
         for page in search_result.results:
             # Get the excerpt from the original search results
             for result_item in results.get("results", []):
-                if result_item.get("content", {}).get("id") == page.id:
+                if get_search_result_identifier(result_item) == page.id:
                     excerpt = result_item.get("excerpt", "")
                     if excerpt:
-                        # Process the excerpt as HTML content
+                        # A truncated excerpt can contain half of a UTF-16
+                        # pair. Remove surrogate code points before HTML parsing.
+                        excerpt = re.sub(r"[\ud800-\udfff]", "", excerpt)
                         space_key = page.space.key if page.space else ""
                         _, processed_markdown = self.preprocessor.process_html_content(
                             excerpt,
@@ -123,13 +220,18 @@ class SearchMixin(ConfluenceClient):
             MCPAtlassianAuthenticationError: If authentication fails
                 with the Confluence API (401/403)
         """
+        limit = clamp_limit(limit, context="confluence.search_user")
+
         if self.config.is_cloud:
             # Cloud: use CQL search endpoint
             results = self.confluence.get(
                 "rest/api/search/user",
                 params={"cql": cql, "limit": limit},
             )
-            search_result = ConfluenceUserSearchResults.from_api_response(results or {})
+            # Surface malformed responses (missing "results") as errors while
+            # allowing a genuine "results": [] to return an empty list.
+            self._validate_search_response(results, "user search")
+            search_result = ConfluenceUserSearchResults.from_api_response(results)
             return search_result.results
 
         # Server/DC: fall back to group member API
@@ -166,6 +268,9 @@ class SearchMixin(ConfluenceClient):
                 f"rest/api/group/{encoded_group}/member",
                 params={"start": start, "limit": page_size},
             )
+            # Surface malformed responses (missing "results") as errors while
+            # allowing a genuine "results": [] to end pagination cleanly.
+            self._validate_search_response(response, "user search")
             members = response.get("results", [])
 
             for member in members:
@@ -179,6 +284,8 @@ class SearchMixin(ConfluenceClient):
                         user.is_active = True
                     result = ConfluenceUserSearchResult(
                         user=user,
+                        username=username or None,
+                        user_key=member.get("userKey"),
                         title=display,
                         entity_type="user",
                     )

@@ -28,7 +28,7 @@ Go to https://id.atlassian.com/manage-profile/security/api-tokens and create a t
 
 ### 2. Configure Your IDE
 
-Add to your Claude Desktop or Cursor MCP configuration:
+Add to your Claude Desktop, Cursor, or GitHub Copilot MCP configuration:
 
 ```json
 {
@@ -51,6 +51,25 @@ Add to your Claude Desktop or Cursor MCP configuration:
 
 > **Server/Data Center users**: Use `JIRA_PERSONAL_TOKEN` instead of `JIRA_USERNAME` + `JIRA_API_TOKEN`. See [Authentication](https://mcp-atlassian.soomiles.com/docs/authentication) for details.
 
+#### Autohand Code
+
+Use the same `uvx` server with your Atlassian credentials:
+
+```bash
+autohand mcp add mcp-atlassian env \
+  JIRA_URL=https://your-company.atlassian.net \
+  JIRA_USERNAME=your.email@company.com \
+  JIRA_API_TOKEN=your_api_token \
+  CONFLUENCE_URL=https://your-company.atlassian.net/wiki \
+  CONFLUENCE_USERNAME=your.email@company.com \
+  CONFLUENCE_API_TOKEN=your_api_token \
+  uvx mcp-atlassian
+```
+
+Add `--scope project` after `add` to keep the configuration in the current
+project. See [Autohand Code](https://github.com/autohandai/code-cli/) for current
+installation and CLI details.
+
 ### 3. Start Using
 
 Ask your AI assistant to:
@@ -58,6 +77,43 @@ Ask your AI assistant to:
 - **"Search Confluence for onboarding docs"**
 - **"Create a bug ticket for the login issue"**
 - **"Update the status of PROJ-123 to Done"**
+
+## Multi-User Mode (URL-only Server)
+
+Deploy one shared remote MCP server that holds **no credentials** — each MCP
+client supplies its own Atlassian username + API token (or PAT / OAuth token)
+per request. Useful for teams sharing a single hosted MCP service while each
+person acts under their own Atlassian permissions.
+
+```bash
+JIRA_URL=https://your-company.atlassian.net \
+CONFLUENCE_URL=https://your-company.atlassian.net/wiki \
+uvx mcp-atlassian --transport streamable-http --multi-user --port 9000
+```
+
+Then each client sends its own credentials per request:
+
+```json
+{
+  "mcpServers": {
+    "atlassian": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Basic <base64(email:api_token)>"
+      }
+    }
+  }
+}
+```
+
+`Authorization: Bearer <oauth_token>` (Cloud OAuth) and `Authorization: Token
+<pat>` (Server/DC) are also supported. The server enforces its configured
+`JIRA_URL` / `CONFLUENCE_URL` and ignores per-request URL override headers for
+SSRF protection. For Cloud OAuth the tenant (Cloud ID) is pinned to the
+configured URL, so `X-Atlassian-Cloud-Id` is optional and a mismatching one is
+rejected. See
+[HTTP Transport](https://mcp-atlassian.soomiles.com/docs/http-transport#multi-user-mode-url-only-server)
+for full details.
 
 ## Documentation
 
@@ -95,7 +151,7 @@ Documentation is also available in [llms.txt format](https://llmstxt.org/), whic
 | `jira_update_issue` - Update issues | `confluence_update_page` - Update pages |
 | `jira_transition_issue` - Change status | `confluence_add_comment` - Add comments |
 
-**72 tools total** — See [Tools Reference](https://mcp-atlassian.soomiles.com/docs/tools-reference) for the complete list.
+**98 tools total** — See [Tools Reference](https://mcp-atlassian.soomiles.com/docs/tools-reference) for the complete list.
 
 ## Security
 
@@ -103,7 +159,8 @@ Never share API tokens. Keep `.env` files secure. See [SECURITY.md](SECURITY.md)
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and
+[Releasing](RELEASING.md) for release checks and publishing steps.
 
 ## License
 

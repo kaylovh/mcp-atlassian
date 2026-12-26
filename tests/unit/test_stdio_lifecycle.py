@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 
 
 def _build_probe_payload() -> str:
@@ -25,6 +26,7 @@ def test_stdio_homebrew_probe_exits_after_stdin_close() -> None:
     env = os.environ.copy()
     env.update(
         {
+            "FASTMCP_CHECK_FOR_UPDATES": "off",
             "JIRA_URL": "https://example.atlassian.net",
             "JIRA_USERNAME": "user@example.com",
             "JIRA_API_TOKEN": "x",
@@ -32,10 +34,12 @@ def test_stdio_homebrew_probe_exits_after_stdin_close() -> None:
     )
 
     result = subprocess.run(
-        ["uv", "run", "mcp-atlassian"],
+        ["uv", "run", "--frozen", "mcp-atlassian"],
         input=_build_probe_payload(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
         check=False,
         timeout=15,
@@ -48,6 +52,38 @@ def test_stdio_homebrew_probe_exits_after_stdin_close() -> None:
 
     assert result.returncode == 0, combined_output[:1000]
     assert any('"id":1' in line for line in jsonrpc_lines), combined_output[:1000]
-    assert any('"id":2' in line and '"tools"' in line for line in jsonrpc_lines), (
-        combined_output[:1000]
+    # As of mcp-sdk 1.27, in-flight handlers are cancelled when the transport
+    # closes. Since stdin reaches EOF immediately after the last message, the
+    # tools/list response may be cancelled before reaching stdout. A clean exit
+    # and initialize response are sufficient to verify shutdown behavior.
+
+
+def test_stdio_without_service_configuration_fails_on_stderr(tmp_path: Path) -> None:
+    """An unconfigured local client should see setup guidance before any RPC."""
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "WINDIR")
+        if key in os.environ
+    }
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        PYTHON_DOTENV_DISABLED="1",
+        FASTMCP_CHECK_FOR_UPDATES="off",
+        FASTMCP_SHOW_SERVER_BANNER="false",
     )
+    result = subprocess.run(
+        ["mcp-atlassian", "--transport", "stdio"],
+        cwd=tmp_path,
+        env=env,
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 1
+    assert not result.stdout
+    assert "JIRA_URL" in result.stderr
+    assert "CONFLUENCE_URL" in result.stderr
+    assert "Traceback" not in result.stderr

@@ -194,6 +194,19 @@ class TestFieldOptionsMixin:
 
     # -- get_field_contexts -------------------------------------------------
 
+    def test_global_context_after_first_page(self, mixin: FieldOptionsMixin) -> None:
+        mixin.jira.get.side_effect = [
+            {"values": [{"id": "1"}], "total": 2, "isLast": False},
+            {"values": [{"id": "2", "isGlobalContext": True}], "isLast": True},
+            {"values": [{"id": "3", "value": "Global"}]},
+        ]
+
+        options = mixin.get_field_options("customfield_1")
+        calls = mixin.jira.get.call_args_list
+        assert calls[1].kwargs["params"]["startAt"] == 1
+        assert calls[2].args[0].endswith("/context/2/option")
+        assert [option.value for option in options] == ["Global"]
+
     def test_contexts_cloud(self, mixin):
         mixin.config.is_cloud = True
         mixin.jira.get = MagicMock(
@@ -249,6 +262,35 @@ class TestFieldOptionsMixin:
         assert len(result) == 3
         assert result[0].value == "High"
         assert result[2].value == "Low"
+        mixin.jira.get.assert_called_once()
+
+    def test_flat_options_across_pages(self, mixin: FieldOptionsMixin) -> None:
+        """A child can reference a parent outside the current page."""
+        mixin.jira.get.side_effect = [
+            {"total": 2, "values": [{"id": "6", "value": "LA", "optionId": 5}]},
+            {"total": 2, "values": [{"id": "5", "value": "West"}]},
+        ]
+        options = mixin.get_field_options("customfield_542", context_id="7")
+        assert [row.id for row in options] == ["5"]
+        assert options[0].child_options[0].value == "LA"
+        assert mixin.jira.get.call_count == 2
+
+    def test_nested_server_choices(self, mixin: FieldOptionsMixin) -> None:
+        """Read nested choices from createmeta, respecting a legacy empty list."""
+        mixin.config.is_cloud = False
+        mixin.get_project_issue_types = MagicMock(
+            return_value=[{"id": "5", "name": "Task"}]
+        )
+        west = {"id": "5", "value": "West", "children": [{"id": "6", "value": "LA"}]}
+        east = {"id": "7", "value": "East", "children": ["NY"], "cascadingOptions": []}
+        mixin.jira.issue_createmeta_fieldtypes.return_value = {
+            "values": [{"fieldId": "customfield_542", "allowedValues": [west, east]}]
+        }
+        options = mixin.get_field_options(
+            "customfield_542", project_key="LOC", issue_type="Task"
+        )
+        assert options[0].to_simplified_dict()["child_options"] == west["children"]
+        assert options[1].child_options == []
 
     def test_options_cloud_auto_context(self, mixin):
         """When context_id is None, auto-resolve via get_field_contexts."""
@@ -516,3 +558,140 @@ class TestFieldOptionsMixin:
         )
         assert len(result) == 1
         assert result[0].value == "Yes"
+
+
+# ============================================================================
+# Regression Tests — upstream #673
+# ============================================================================
+
+
+class TestGetFieldOptionsRegression673:
+    """Regression for https://github.com/sooperset/mcp-atlassian/issues/673.
+
+    Issue: "Get Jira custom field available values"
+    Status: RESOLVED — get_field_options MCP tool already exists and the
+    fetcher method returns option values with id, value, and disabled fields.
+
+    These tests prove the end-to-end data contract: the fetcher returns
+    FieldOption objects with the fields users need to inspect available values.
+    """
+
+    @pytest.fixture
+    def mixin(self, jira_fetcher: JiraFetcher) -> FieldOptionsMixin:
+        """Create a FieldOptionsMixin configured for Cloud."""
+        fetcher = jira_fetcher
+        fetcher.config = MagicMock()
+        fetcher.config.is_cloud = True
+        return fetcher
+
+    def test_get_field_options_returns_option_values(self, mixin):
+        """get_field_options returns a list of FieldOption with value populated.
+
+        Regression: the core ask in #673 was to retrieve the available values
+        (strings) for a custom field so callers know what to submit.
+        """
+        mixin.jira.get = MagicMock(
+            return_value={
+                "values": [
+                    {"id": "10100", "value": "Blocker", "disabled": False},
+                    {"id": "10101", "value": "Critical", "disabled": False},
+                    {"id": "10102", "value": "Major", "disabled": False},
+                ],
+                "startAt": 0,
+                "maxResults": 50,
+                "total": 3,
+            }
+        )
+
+        result = mixin.get_field_options("customfield_10016", context_id="10001")
+
+        assert isinstance(result, list)
+        assert len(result) == 3
+        values = [opt.value for opt in result]
+        assert "Blocker" in values
+        assert "Critical" in values
+        assert "Major" in values
+
+    def test_get_field_options_returns_field_option_objects(self, mixin):
+        """Each returned item is a FieldOption with id, value, disabled attrs."""
+        mixin.jira.get = MagicMock(
+            return_value={
+                "values": [{"id": "10200", "value": "Yes", "disabled": False}],
+                "startAt": 0,
+                "maxResults": 50,
+                "total": 1,
+            }
+        )
+
+        result = mixin.get_field_options("customfield_10020", context_id="10001")
+
+        assert len(result) == 1
+        opt = result[0]
+        assert isinstance(opt, FieldOption)
+        assert opt.id == "10200"
+        assert opt.value == "Yes"
+        assert opt.disabled is False
+
+    def test_get_field_options_to_simplified_dict_contract(self, mixin):
+        """to_simplified_dict() provides the serialisable form consumers need."""
+        mixin.jira.get = MagicMock(
+            return_value={
+                "values": [
+                    {"id": "10300", "value": "Done", "disabled": False},
+                    {"id": "10301", "value": "Won't Do", "disabled": True},
+                ],
+                "startAt": 0,
+                "maxResults": 50,
+                "total": 2,
+            }
+        )
+
+        result = mixin.get_field_options("customfield_10030", context_id="10001")
+
+        active = next(o for o in result if o.value == "Done")
+        deprecated = next(o for o in result if o.value == "Won't Do")
+
+        active_dict = active.to_simplified_dict()
+        assert active_dict["id"] == "10300"
+        assert active_dict["value"] == "Done"
+        assert "disabled" not in active_dict  # omitted when False
+
+        deprecated_dict = deprecated.to_simplified_dict()
+        assert deprecated_dict["disabled"] is True
+
+    def test_get_field_options_server_returns_allowed_values(self, mixin):
+        """Server/DC path: allowedValues from createmeta are returned as options.
+
+        Confirms the feature works on Jira Server/DC as well as Cloud.
+        """
+        mixin.config.is_cloud = False
+        mixin.get_project_issue_types = MagicMock(
+            return_value=[{"id": "10001", "name": "Story"}]
+        )
+        mixin.jira.issue_createmeta_fieldtypes = MagicMock(
+            return_value={
+                "maxResults": 50,
+                "startAt": 0,
+                "total": 1,
+                "isLast": True,
+                "values": [
+                    {
+                        "fieldId": "customfield_10016",
+                        "required": False,
+                        "name": "Sprint",
+                        "allowedValues": [
+                            {"id": "1", "value": "Sprint 1"},
+                            {"id": "2", "value": "Sprint 2"},
+                        ],
+                    },
+                ],
+            }
+        )
+
+        result = mixin.get_field_options(
+            "customfield_10016", project_key="PROJ", issue_type="Story"
+        )
+
+        assert len(result) == 2
+        assert result[0].value == "Sprint 1"
+        assert result[1].value == "Sprint 2"

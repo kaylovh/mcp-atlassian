@@ -1,5 +1,6 @@
 """Tests for the Jira config module."""
 
+import logging
 import os
 from unittest.mock import patch
 
@@ -7,6 +8,7 @@ import pytest
 
 from mcp_atlassian.jira.config import JiraConfig
 from mcp_atlassian.utils.oauth import OAuthConfig
+from mcp_atlassian.utils.proxy import DEFAULT_PROXY_WPAD_URL
 
 
 def test_from_env_basic_auth():
@@ -96,6 +98,84 @@ def test_from_env_missing_server_auth():
             JiraConfig.from_env()
 
 
+def test_from_env_multi_user_url_only_cloud():
+    """Multi-user mode: server only needs JIRA_URL, no creds required."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "MCP_ATLASSIAN_MULTI_USER_MODE": "true",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.url == "https://test.atlassian.net"
+        assert config.auth_type is None
+        assert config.username is None
+        assert config.api_token is None
+        assert config.is_auth_configured() is True
+
+
+def test_from_env_multi_user_url_only_server():
+    """Multi-user mode also works for Server/DC URLs."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://jira.example.com",
+            "MCP_ATLASSIAN_MULTI_USER_MODE": "true",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.auth_type is None
+        assert config.is_auth_configured() is True
+
+
+def test_from_env_multi_user_requires_url():
+    """Strict multi-user mode rejects a server without a pinned Jira URL."""
+    with patch.dict(
+        os.environ,
+        {"MCP_ATLASSIAN_MULTI_USER_MODE": "true"},
+        clear=True,
+    ):
+        with pytest.raises(ValueError, match="Missing required JIRA_URL"):
+            JiraConfig.from_env()
+
+
+def test_from_env_multi_user_legacy_oauth_enable_alias():
+    """ATLASSIAN_OAUTH_ENABLE remains a backwards-compatible alias."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "ATLASSIAN_OAUTH_ENABLE": "true",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        # Either auth_type=None (multi-user) or "oauth" (minimal OAuth) is fine,
+        # but is_auth_configured must accept it so tools remain available.
+        assert config.is_auth_configured() is True
+
+
+def test_from_env_multi_user_does_not_override_basic():
+    """When full creds are present, basic auth wins regardless of multi-user flag."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "MCP_ATLASSIAN_MULTI_USER_MODE": "true",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.auth_type == "basic"
+        assert config.username == "test_username"
+        assert config.api_token == "test_token"
+
+
 def test_is_cloud():
     """Test that is_cloud property returns correct value."""
     # Arrange & Act - Cloud URL
@@ -152,6 +232,7 @@ def test_from_env_proxy_settings():
             "HTTPS_PROXY": "https://proxy.example.com:8443",
             "SOCKS_PROXY": "socks5://user:pass@proxy.example.com:1080",
             "NO_PROXY": "localhost,127.0.0.1",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
         },
         clear=True,
     ):
@@ -160,6 +241,8 @@ def test_from_env_proxy_settings():
         assert config.https_proxy == "https://proxy.example.com:8443"
         assert config.socks_proxy == "socks5://user:pass@proxy.example.com:1080"
         assert config.no_proxy == "localhost,127.0.0.1"
+        assert config.proxy_wpad_enable is True
+        assert config.proxy_wpad_url == DEFAULT_PROXY_WPAD_URL
 
     # Service-specific overrides
     with patch.dict(
@@ -172,6 +255,9 @@ def test_from_env_proxy_settings():
             "JIRA_HTTPS_PROXY": "https://jira-proxy.example.com:8443",
             "JIRA_SOCKS_PROXY": "socks5://user:pass@jira-proxy.example.com:1080",
             "JIRA_NO_PROXY": "localhost,127.0.0.1,.internal.example.com",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
+            "ATLASSIAN_PROXY_WPAD_URL": "http://global-wpad.example.com/wpad.dat",
+            "JIRA_PROXY_WPAD_URL": "http://jira-wpad.example.com/wpad.dat",
         },
         clear=True,
     ):
@@ -180,6 +266,142 @@ def test_from_env_proxy_settings():
         assert config.https_proxy == "https://jira-proxy.example.com:8443"
         assert config.socks_proxy == "socks5://user:pass@jira-proxy.example.com:1080"
         assert config.no_proxy == "localhost,127.0.0.1,.internal.example.com"
+        assert config.proxy_wpad_enable is True
+        assert config.proxy_wpad_url == "http://jira-wpad.example.com/wpad.dat"
+
+
+def test_from_env_service_specific_wpad_disable_overrides_global():
+    """Test Jira can opt out of globally enabled WPAD/PAC."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
+            "JIRA_PROXY_WPAD_ENABLE": "false",
+            "ATLASSIAN_PROXY_WPAD_URL": "http://global-wpad.example.com/wpad.dat",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.proxy_wpad_enable is False
+        assert config.proxy_wpad_url == "http://global-wpad.example.com/wpad.dat"
+
+
+def test_from_env_internal_only_projects_unset_is_noop():
+    """Unset JIRA_INTERNAL_ONLY_PROJECTS must default to an empty set (no-op)."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.internal_only_projects == frozenset()
+
+
+def test_from_env_internal_only_projects_empty_string_is_noop():
+    """An empty JIRA_INTERNAL_ONLY_PROJECTS value must also be a no-op."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "JIRA_INTERNAL_ONLY_PROJECTS": "",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.internal_only_projects == frozenset()
+
+
+def test_from_env_internal_only_projects_basic():
+    """A simple comma-separated list is parsed and upper-cased."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "JIRA_INTERNAL_ONLY_PROJECTS": "CC,help",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.internal_only_projects == frozenset({"CC", "HELP"})
+
+
+def test_from_env_internal_only_projects_malformed_tolerated():
+    """Whitespace, blank entries (double/trailing commas), and mixed case
+    must not raise and must be normalized away."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "JIRA_INTERNAL_ONLY_PROJECTS": "  cc , ,Help,, support ,cc",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.internal_only_projects == frozenset({"CC", "HELP", "SUPPORT"})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "CC​",  # zero-width space
+        "﻿CC",  # BOM
+        "C‍C",  # zero-width joiner inside the key
+        "⁠CC‌",  # word-joiner + zero-width non-joiner
+    ],
+    ids=["zwsp", "bom", "zwj", "wj-zwnj"],
+)
+def test_from_env_internal_only_projects_strips_invisible_chars(raw):
+    """An invisible character must not silently leave the project unguarded.
+
+    str.strip() does not remove these, so a key pasted from a browser or
+    spreadsheet would never match its issues — and the guard would fail open
+    while the operator believed the project was protected.
+    """
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "JIRA_INTERNAL_ONLY_PROJECTS": raw,
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.internal_only_projects == frozenset({"CC"})
+
+
+def test_from_env_internal_only_projects_warns_on_invalid_key(caplog):
+    """An entry that cannot match any issue is surfaced, not silently dropped."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test_username",
+            "JIRA_API_TOKEN": "test_token",
+            "JIRA_INTERNAL_ONLY_PROJECTS": "CC,not a key!",
+        },
+        clear=True,
+    ):
+        with caplog.at_level(logging.WARNING):
+            config = JiraConfig.from_env()
+
+    assert "CC" in config.internal_only_projects
+    assert "not a key!" in caplog.text
+    assert "NOT guarded" in caplog.text
 
 
 def test_is_cloud_oauth_with_cloud_id():
@@ -401,3 +623,79 @@ def test_from_env_oauth_enable_with_server_url():
         assert config.url == "https://jira.example.com"
         assert config.auth_type == "oauth"
         assert config.is_cloud is False
+
+
+# ---------------------------------------------------------------------------
+# mTLS client certificate auth tests
+# ---------------------------------------------------------------------------
+
+
+def test_from_env_cert_auth_server():
+    """Test cert auth type detected when JIRA_CLIENT_CERT is set on Server/DC."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://jira.example.com",
+            "JIRA_CLIENT_CERT": "/path/to/cert.pem",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.auth_type == "cert"
+        assert config.client_cert == "/path/to/cert.pem"
+        assert config.is_cloud is False
+
+
+def test_from_env_cert_auth_precedence():
+    """PAT takes precedence over cert auth."""
+    with patch.dict(
+        os.environ,
+        {
+            "JIRA_URL": "https://jira.example.com",
+            "JIRA_PERSONAL_TOKEN": "test_pat",
+            "JIRA_CLIENT_CERT": "/path/to/cert.pem",
+        },
+        clear=True,
+    ):
+        config = JiraConfig.from_env()
+        assert config.auth_type == "pat"
+
+
+def test_is_auth_configured_cert():
+    """is_auth_configured returns True for cert auth with client_cert set."""
+    config = JiraConfig(
+        url="https://jira.example.com",
+        auth_type="cert",
+        client_cert="/path/to/cert.pem",
+    )
+    assert config.is_auth_configured() is True
+
+
+def test_is_auth_configured_cert_missing():
+    """is_auth_configured returns False for cert auth without client_cert."""
+    config = JiraConfig(
+        url="https://jira.example.com",
+        auth_type="cert",
+    )
+    assert config.is_auth_configured() is False
+
+
+@pytest.mark.parametrize("method_name", ["from_env", "is_auth_configured"])
+def test_config_methods_do_not_shadow_module_logger(method_name):
+    """No method may rebind `logger` as a local.
+
+    The module already binds `logger` to the same logger name, so a local
+    `logger = logging.getLogger(...)` inside a method is redundant — and it
+    makes the name local to the *entire* method, so any `logger` call that
+    executes before the rebind raises UnboundLocalError. That stayed
+    invisible only because the single call sat on the line right after the
+    rebind; adding a second one anywhere earlier in the method broke it
+    immediately.
+    """
+    method = getattr(JiraConfig, method_name)
+    code = getattr(method, "__func__", method).__code__
+    assert "logger" not in code.co_varnames, (
+        f"JiraConfig.{method_name} rebinds `logger` as a local; use the "
+        "module-level logger so earlier calls in the method cannot raise "
+        "UnboundLocalError"
+    )

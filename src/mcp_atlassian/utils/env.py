@@ -1,6 +1,13 @@
 """Environment variable utility functions for MCP Atlassian."""
 
+import logging
 import os
+from typing import Annotated
+
+from pydantic import Field, TypeAdapter
+from pydantic_core import SchemaError
+
+logger = logging.getLogger("mcp-atlassian.env")
 
 
 def is_env_truthy(env_var_name: str, default: str = "") -> bool:
@@ -35,6 +42,35 @@ def is_env_extended_truthy(env_var_name: str, default: str = "") -> bool:
     return os.getenv(env_var_name, default).lower() in ("true", "1", "yes", "y", "on")
 
 
+def is_url_only_multi_user_mode() -> bool:
+    """Check whether strict URL-only multi-user mode is enabled.
+
+    Returns:
+        True when ``MCP_ATLASSIAN_MULTI_USER_MODE`` is enabled.
+    """
+    return is_env_truthy("MCP_ATLASSIAN_MULTI_USER_MODE")
+
+
+def is_multi_user_mode() -> bool:
+    """Check whether any per-request credential mode is enabled.
+
+    Strict URL-only mode requires `JIRA_URL` / `CONFLUENCE_URL`. Both modes
+    expect every MCP client to supply its own credentials per request via the
+    `Authorization` header. Strict URL-only mode resolves the Cloud OAuth
+    tenant from the configured URL, while legacy mode accepts it from
+    `X-Atlassian-Cloud-Id`. URL override headers are ignored in strict URL-only
+    mode. Tools remain available without global credentials.
+
+    The legacy `ATLASSIAN_OAUTH_ENABLE` mode is also recognised for service
+    discovery. Unlike strict URL-only mode, it retains support for per-request
+    URL headers for backwards compatibility.
+
+    Returns:
+        True when either per-request credential mode is enabled.
+    """
+    return is_url_only_multi_user_mode() or is_env_truthy("ATLASSIAN_OAUTH_ENABLE")
+
+
 def is_env_ssl_verify(env_var_name: str, default: str = "true") -> bool:
     """Check SSL verification setting with secure defaults.
 
@@ -49,6 +85,88 @@ def is_env_ssl_verify(env_var_name: str, default: str = "true") -> bool:
         True unless explicitly set to false values
     """
     return os.getenv(env_var_name, default).lower() not in ("false", "0", "no")
+
+
+def get_int_env(env_var_name: str, default: int) -> int:
+    """Read an environment variable as an integer, falling back to `default`.
+
+    Logs a warning and falls back to `default` if the variable is set to a
+    non-integer value.
+
+    Args:
+        env_var_name: Name of the environment variable to read
+        default: Value to return when the variable is unset or unparseable
+
+    Returns:
+        Parsed integer value, or `default`
+    """
+    raw = os.getenv(env_var_name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid int for %s=%r; using default %d", env_var_name, raw, default
+        )
+        return default
+
+
+def get_float_env(env_var_name: str, default: float) -> float:
+    """Read an environment variable as a float, falling back to `default`.
+
+    Logs a warning and falls back to `default` if the variable is set to a
+    non-float value.
+
+    Args:
+        env_var_name: Name of the environment variable to read
+        default: Value to return when the variable is unset or unparseable
+
+    Returns:
+        Parsed float value, or `default`
+    """
+    raw = os.getenv(env_var_name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid float for %s=%r; using default %s", env_var_name, raw, default
+        )
+        return default
+
+
+def get_regex_env(env_var_name: str, default: str) -> str:
+    """Read an environment variable as a regex pattern, falling back to `default`.
+
+    Logs a warning and falls back to `default` if the variable is set to a
+    pattern that does not compile. Patterns read this way are consumed at import
+    time by Pydantic field validators, so an uncompilable value would otherwise
+    take the whole server down over a typo in one setting.
+
+    Args:
+        env_var_name: Name of the environment variable to read
+        default: Value to return when the variable is unset or uncompilable
+
+    Returns:
+        The configured pattern, or `default`
+    """
+    raw = os.getenv(env_var_name)
+    if not raw:
+        return default
+    try:
+        TypeAdapter(Annotated[str, Field(pattern=raw)])
+    except SchemaError as exc:
+        logger.warning(
+            "Invalid regex for %s=%r (%s); using default %r",
+            env_var_name,
+            raw,
+            exc,
+            default,
+        )
+        return default
+    return raw
 
 
 def get_custom_headers(env_var_name: str) -> dict[str, str]:
@@ -91,3 +209,33 @@ def get_custom_headers(env_var_name: str) -> dict[str, str]:
             headers[key] = value
 
     return headers
+
+
+def get_header_names(env_var_name: str) -> list[str]:
+    """Parse comma-separated HTTP header names from an environment variable.
+
+    Args:
+        env_var_name: Name of the environment variable to read.
+
+    Returns:
+        List of parsed header names, preserving the first configured casing.
+    """
+    header_string = os.getenv(env_var_name)
+    if not header_string or not header_string.strip():
+        return []
+
+    header_names: list[str] = []
+    seen_names: set[str] = set()
+    for raw_name in header_string.split(","):
+        header_name = raw_name.strip()
+        if not header_name:
+            continue
+
+        normalized_name = header_name.lower()
+        if normalized_name in seen_names:
+            continue
+
+        seen_names.add(normalized_name)
+        header_names.append(header_name)
+
+    return header_names

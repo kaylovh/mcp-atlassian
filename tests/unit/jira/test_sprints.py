@@ -1,5 +1,6 @@
 """Tests for the Jira SprintMixin"""
 
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -136,6 +137,39 @@ def test_create_sprint(sprints_mixin, mock_sprints):
         goal="Your goal",
     )
     assert result == JiraSprint.from_api_response(mock_sprints["values"][1])
+
+
+@pytest.mark.parametrize(
+    ("start_date", "end_date"),
+    [
+        ("2099-05-01", "2099-05-15"),
+        ("2099-05-01T09:00:00", "2099-05-15T09:00:00"),
+        ("2099-05-01T00:00:00.000Z", "2099-05-15"),
+    ],
+)
+def test_create_sprint_end_date_without_timezone(
+    sprints_mixin: SprintsMixin,
+    mock_sprints: dict[str, Any],
+    start_date: str,
+    end_date: str,
+) -> None:
+    """An end date without a timezone is compared as UTC, like the start date."""
+    sprints_mixin.jira.create_sprint.return_value = mock_sprints["values"][1]
+
+    sprints_mixin.create_sprint(
+        sprint_name="Sprint 1",
+        board_id="10001",
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    sprints_mixin.jira.create_sprint.assert_called_once_with(
+        name="Sprint 1",
+        board_id="10001",
+        start_date=start_date,
+        end_date=end_date,
+        goal=None,
+    )
 
 
 def test_create_sprint_http_exception(sprints_mixin, mock_sprints):
@@ -383,3 +417,54 @@ def test_add_issues_to_sprint_generic_exception(sprints_mixin):
 
     with pytest.raises(Exception, match="Connection error"):
         sprints_mixin.add_issues_to_sprint("100", ["PROJ-1"])
+
+
+# ============================================================================
+# move_issues_to_backlog tests
+# ============================================================================
+
+
+def test_move_issues_to_backlog_single_key(sprints_mixin):
+    """Test move_issues_to_backlog with a single issue key."""
+    sprints_mixin.jira.post.return_value = None
+
+    result = sprints_mixin.move_issues_to_backlog(["PROJ-1"])
+
+    assert result is True
+    sprints_mixin.jira.post.assert_called_once_with(
+        "rest/agile/1.0/backlog/issue",
+        data={"issues": ["PROJ-1"]},
+    )
+
+
+def test_move_issues_to_backlog_multiple_keys(sprints_mixin):
+    """Test move_issues_to_backlog with multiple issue keys."""
+    sprints_mixin.jira.post.return_value = None
+
+    result = sprints_mixin.move_issues_to_backlog(["PROJ-1", "PROJ-2", "PROJ-3"])
+
+    assert result is True
+    sprints_mixin.jira.post.assert_called_once_with(
+        "rest/agile/1.0/backlog/issue",
+        data={"issues": ["PROJ-1", "PROJ-2", "PROJ-3"]},
+    )
+
+
+def test_move_issues_to_backlog_http_error(sprints_mixin):
+    """Test move_issues_to_backlog propagates HTTPError."""
+    sprints_mixin.jira.post.side_effect = requests.HTTPError(
+        response=MagicMock(content="Server error")
+    )
+
+    with pytest.raises(requests.HTTPError):
+        sprints_mixin.move_issues_to_backlog(["PROJ-1"])
+
+    sprints_mixin.jira.post.assert_called_once()
+
+
+def test_move_issues_to_backlog_generic_exception(sprints_mixin):
+    """Test move_issues_to_backlog propagates generic exceptions."""
+    sprints_mixin.jira.post.side_effect = Exception("Connection error")
+
+    with pytest.raises(Exception, match="Connection error"):
+        sprints_mixin.move_issues_to_backlog(["PROJ-1"])

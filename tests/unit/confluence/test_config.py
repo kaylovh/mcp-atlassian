@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from mcp_atlassian.confluence.config import ConfluenceConfig
+from mcp_atlassian.utils.proxy import DEFAULT_PROXY_WPAD_URL
 
 
 def test_from_env_success():
@@ -24,6 +25,37 @@ def test_from_env_success():
         assert config.url == "https://test.atlassian.net/wiki"
         assert config.username == "test_username"
         assert config.api_token == "test_token"
+
+
+def test_from_env_attachment_download_use_v1_tristate():
+    """unset/empty -> None (auto); only an explicit value forces True/False."""
+    base = {
+        "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+        "CONFLUENCE_USERNAME": "test_username",
+        "CONFLUENCE_API_TOKEN": "test_token",
+    }
+    with patch.dict("os.environ", base, clear=True):
+        assert ConfluenceConfig.from_env().attachment_download_use_v1 is None
+    # Present-but-empty (e.g. injected as "") must stay auto, not force legacy.
+    for empty in ("", "   "):
+        with patch.dict(
+            "os.environ",
+            {**base, "CONFLUENCE_ATTACHMENT_DOWNLOAD_USE_V1": empty},
+            clear=True,
+        ):
+            assert ConfluenceConfig.from_env().attachment_download_use_v1 is None
+    with patch.dict(
+        "os.environ",
+        {**base, "CONFLUENCE_ATTACHMENT_DOWNLOAD_USE_V1": "true"},
+        clear=True,
+    ):
+        assert ConfluenceConfig.from_env().attachment_download_use_v1 is True
+    with patch.dict(
+        "os.environ",
+        {**base, "CONFLUENCE_ATTACHMENT_DOWNLOAD_USE_V1": "false"},
+        clear=True,
+    ):
+        assert ConfluenceConfig.from_env().attachment_download_use_v1 is False
 
 
 def test_from_env_missing_url():
@@ -71,6 +103,82 @@ def test_from_env_missing_server_auth():
             match="Server/Data Center authentication requires CONFLUENCE_PERSONAL_TOKEN",
         ):
             ConfluenceConfig.from_env()
+
+
+def test_from_env_multi_user_url_only_cloud():
+    """Multi-user mode: server only needs CONFLUENCE_URL, no creds required."""
+    with patch.dict(
+        "os.environ",
+        {
+            "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+            "MCP_ATLASSIAN_MULTI_USER_MODE": "true",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.url == "https://test.atlassian.net/wiki"
+        assert config.auth_type is None
+        assert config.username is None
+        assert config.api_token is None
+        assert config.is_auth_configured() is True
+
+
+def test_from_env_multi_user_url_only_server():
+    """Multi-user mode also works for Server/DC URLs."""
+    with patch.dict(
+        "os.environ",
+        {
+            "CONFLUENCE_URL": "https://confluence.example.com",
+            "MCP_ATLASSIAN_MULTI_USER_MODE": "true",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.auth_type is None
+        assert config.is_auth_configured() is True
+
+
+def test_from_env_multi_user_requires_url():
+    """Strict multi-user mode rejects a server without a pinned Confluence URL."""
+    with patch.dict(
+        "os.environ",
+        {"MCP_ATLASSIAN_MULTI_USER_MODE": "true"},
+        clear=True,
+    ):
+        with pytest.raises(ValueError, match="Missing required CONFLUENCE_URL"):
+            ConfluenceConfig.from_env()
+
+
+def test_from_env_multi_user_legacy_oauth_enable_alias():
+    """ATLASSIAN_OAUTH_ENABLE remains a backwards-compatible alias."""
+    with patch.dict(
+        "os.environ",
+        {
+            "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+            "ATLASSIAN_OAUTH_ENABLE": "true",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.is_auth_configured() is True
+
+
+def test_from_env_multi_user_does_not_override_basic():
+    """When full creds are present, basic auth wins regardless of multi-user flag."""
+    with patch.dict(
+        "os.environ",
+        {
+            "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+            "CONFLUENCE_USERNAME": "test_username",
+            "CONFLUENCE_API_TOKEN": "test_token",
+            "MCP_ATLASSIAN_MULTI_USER_MODE": "true",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.auth_type == "basic"
+        assert config.username == "test_username"
+        assert config.api_token == "test_token"
 
 
 def test_is_cloud():
@@ -129,6 +237,7 @@ def test_from_env_proxy_settings():
             "HTTPS_PROXY": "https://proxy.example.com:8443",
             "SOCKS_PROXY": "socks5://user:pass@proxy.example.com:1080",
             "NO_PROXY": "localhost,127.0.0.1",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
         },
         clear=True,
     ):
@@ -137,6 +246,8 @@ def test_from_env_proxy_settings():
         assert config.https_proxy == "https://proxy.example.com:8443"
         assert config.socks_proxy == "socks5://user:pass@proxy.example.com:1080"
         assert config.no_proxy == "localhost,127.0.0.1"
+        assert config.proxy_wpad_enable is True
+        assert config.proxy_wpad_url == DEFAULT_PROXY_WPAD_URL
 
     # Service-specific overrides
     with patch.dict(
@@ -149,6 +260,9 @@ def test_from_env_proxy_settings():
             "CONFLUENCE_HTTPS_PROXY": "https://confluence-proxy.example.com:8443",
             "CONFLUENCE_SOCKS_PROXY": "socks5://user:pass@confluence-proxy.example.com:1080",
             "CONFLUENCE_NO_PROXY": "localhost,127.0.0.1,.internal.example.com",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
+            "ATLASSIAN_PROXY_WPAD_URL": "http://global-wpad.example.com/wpad.dat",
+            "CONFLUENCE_PROXY_WPAD_URL": "http://confluence-wpad.example.com/wpad.dat",
         },
         clear=True,
     ):
@@ -159,6 +273,27 @@ def test_from_env_proxy_settings():
             config.socks_proxy == "socks5://user:pass@confluence-proxy.example.com:1080"
         )
         assert config.no_proxy == "localhost,127.0.0.1,.internal.example.com"
+        assert config.proxy_wpad_enable is True
+        assert config.proxy_wpad_url == "http://confluence-wpad.example.com/wpad.dat"
+
+
+def test_from_env_service_specific_wpad_disable_overrides_global():
+    """Test Confluence can opt out of globally enabled WPAD/PAC."""
+    with patch.dict(
+        os.environ,
+        {
+            "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+            "CONFLUENCE_USERNAME": "test_username",
+            "CONFLUENCE_API_TOKEN": "test_token",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
+            "CONFLUENCE_PROXY_WPAD_ENABLE": "false",
+            "ATLASSIAN_PROXY_WPAD_URL": "http://global-wpad.example.com/wpad.dat",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.proxy_wpad_enable is False
+        assert config.proxy_wpad_url == "http://global-wpad.example.com/wpad.dat"
 
 
 def test_is_cloud_oauth_with_cloud_id():
@@ -329,3 +464,79 @@ def test_from_env_oauth_enable_with_server_url():
         assert config.url == "https://confluence.example.com"
         assert config.auth_type == "oauth"
         assert config.is_cloud is False
+
+
+# ---------------------------------------------------------------------------
+# mTLS client certificate auth tests
+# ---------------------------------------------------------------------------
+
+
+def test_from_env_cert_auth_server():
+    """Test cert auth type detected when CONFLUENCE_CLIENT_CERT is set on Server/DC."""
+    with patch.dict(
+        os.environ,
+        {
+            "CONFLUENCE_URL": "https://confluence.example.com",
+            "CONFLUENCE_CLIENT_CERT": "/path/to/cert.pem",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.auth_type == "cert"
+        assert config.client_cert == "/path/to/cert.pem"
+        assert config.is_cloud is False
+
+
+def test_from_env_cert_auth_precedence():
+    """PAT takes precedence over cert auth."""
+    with patch.dict(
+        os.environ,
+        {
+            "CONFLUENCE_URL": "https://confluence.example.com",
+            "CONFLUENCE_PERSONAL_TOKEN": "test_pat",
+            "CONFLUENCE_CLIENT_CERT": "/path/to/cert.pem",
+        },
+        clear=True,
+    ):
+        config = ConfluenceConfig.from_env()
+        assert config.auth_type == "pat"
+
+
+def test_is_auth_configured_cert():
+    """is_auth_configured returns True for cert auth with client_cert set."""
+    config = ConfluenceConfig(
+        url="https://confluence.example.com",
+        auth_type="cert",
+        client_cert="/path/to/cert.pem",
+    )
+    assert config.is_auth_configured() is True
+
+
+def test_is_auth_configured_cert_missing():
+    """is_auth_configured returns False for cert auth without client_cert."""
+    config = ConfluenceConfig(
+        url="https://confluence.example.com",
+        auth_type="cert",
+    )
+    assert config.is_auth_configured() is False
+
+
+@pytest.mark.parametrize("method_name", ["from_env", "is_auth_configured"])
+def test_config_methods_do_not_shadow_module_logger(method_name):
+    """No method may rebind `logger` as a local.
+
+    The module already binds `logger` to the same logger name, so a local
+    `logger = logging.getLogger(...)` inside a method is redundant — and it
+    makes the name local to the *entire* method, so any `logger` call that
+    executes before the rebind raises UnboundLocalError. That stayed
+    invisible only because the single call sat on the line right after the
+    rebind; adding a second one anywhere earlier in the method broke it
+    immediately.
+    """
+    method = getattr(ConfluenceConfig, method_name)
+    code = getattr(method, "__func__", method).__code__
+    assert "logger" not in code.co_varnames, (
+        f"ConfluenceConfig.{method_name} rebinds `logger` as a local; use the "
+        "module-level logger so earlier calls in the method cannot raise "
+        "UnboundLocalError"
+    )
